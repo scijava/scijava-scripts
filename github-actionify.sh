@@ -109,34 +109,46 @@ checkCustomized() {
 	customized=true
 }
 
-# Determines the Java version needed to build the project.
-javaVersion() {
+# Determines the major Java version given by the property named $1,
+# or prints nothing if it cannot be determined.
+javaVersionProperty() {
+	prop=$1
 	jv=
 	if which mvn >/dev/null 2>&1
 	then
 		# Note: The sed expression strips stray ANSI escape sequences.
 		jv=$(mvn -B -q -Denforcer.skip=true \
 			org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate \
-			-Dexpression=scijava.jvm.version -DforceStdout 2>/dev/null |
+			-Dexpression="$prop" -DforceStdout 2>/dev/null |
 			sed 's;.\[[0-9;]*m;;g')
 	fi
 	case "$jv" in
 		[0-9]*) ;;
-		*)
-			warn "Could not evaluate scijava.jvm.version via Maven; falling back to pom.xml"
-			jv=$(grep -o '<scijava.jvm.version>[^<]*' pom.xml | head -n1 | sed 's;.*>;;')
-			;;
+		*) jv=$(grep -o "<$prop>[^<]*" pom.xml | head -n1 | sed 's;.*>;;') ;;
 	esac
 	# Convert legacy version strings (e.g. 1.8) to modern ones (e.g. 8).
 	case "$jv" in
 		1.*) jv=${jv#1.} ;;
 	esac
 	case "$jv" in
-		''|*[!0-9]*)
-			warn "Could not determine Java version; defaulting to 8"
-			jv=8
-			;;
+		''|*[!0-9]*) ;;
+		*) echo "$jv" ;;
 	esac
+}
+
+# Determines the Java version needed to build the project: the higher of
+# the main code's target version and the test code's target version.
+javaVersion() {
+	jv=$(javaVersionProperty scijava.jvm.version)
+	if [ -z "$jv" ]
+	then
+		warn "Could not determine Java version; defaulting to 8"
+		jv=8
+	fi
+	# Note: The test target version defaults to the main one, but can be
+	# set higher, e.g. so that tests can use newer libraries.
+	tv=$(javaVersionProperty scijava.jvm.test.version)
+	test -n "$tv" && test "$tv" -gt "$jv" && jv=$tv
 	echo "$jv"
 }
 
