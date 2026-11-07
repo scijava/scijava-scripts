@@ -97,6 +97,7 @@ EOL
 }
 
 # Warns if the given file contains lines not matching the given patterns.
+# Records the fact, so that the script exits with code 2 when finished.
 checkCustomized() {
 	file=$1
 	patterns=$2
@@ -105,6 +106,7 @@ checkCustomized() {
 	test "$custom" || return
 	warn "$file contains customizations, which will be lost:"
 	echo "$custom" | sed 's/^/    | /' 1>&2
+	customized=true
 }
 
 # Determines the Java version needed to build the project.
@@ -210,6 +212,8 @@ process() {
 
 	test -e "$ciDir" -a ! -d "$ciDir" && die "$ciDir is not a directory"
 	test -e "$ciConfigBuild" -a ! -f "$ciConfigBuild" && die "$ciConfigBuild is not a regular file"
+
+	customized=
 
 	# If any CI was already in place, consolidate all changes into one commit.
 	consolidate=
@@ -424,6 +428,12 @@ EOL
 			info "Committed: $consolidatedMsg"
 		fi
 	fi
+
+	if [ "$customized" ]
+	then
+		err "Customizations were overwritten; please review the changes"
+		exit 2
+	fi
 }
 
 cat <<EOL
@@ -459,13 +469,25 @@ done
 test "$EXEC" && warn "Simulation only. Run with -f flag to go for real."
 
 # process arguments
+# Exit code: 0 = success; 1 = error; 2 = customizations were overwritten.
+# With multiple directories, the most severe outcome determines the exit code.
 if [ $# -gt 0 ]
 then
+	status=0
 	for d in "$@"
-	do (
-		echo "[$d]"
-		process "$d"
-	) done
+	do
+		(
+			echo "[$d]"
+			process "$d"
+		)
+		rc=$?
+		case "$rc" in
+			0) ;;
+			2) test "$status" -eq 0 && status=2 ;;
+			*) status=1 ;;
+		esac
+	done
+	exit "$status"
 else
 	process .
 fi
