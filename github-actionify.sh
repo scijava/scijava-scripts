@@ -6,28 +6,136 @@
 
 #set -e
 
-dir="$(dirname "$0")"
-
 ciDir=.github
 ciSlugBuild=workflows/build.yml
 ciConfigBuild=$ciDir/$ciSlugBuild
 ciSetupScript=$ciDir/setup.sh
 ciBuildScript=$ciDir/build.sh
+ciObsoleteConfigs="$ciDir/workflows/build-main.yml $ciDir/workflows/build-pr.yml"
 pomMinVersion='17.1.1'
 tmpFile=github-actionify.tmp
 msgPrefix="CI: "
+consolidatedMsg="Update CI to current practices"
 
-info() { echo "- $@"; }
-warn() { echo "[WARNING] $@" 1>&2; }
-err() { echo "[ERROR] $@" 1>&2; }
+info() { echo "- $*"; }
+warn() { echo "[WARNING] $*" 1>&2; }
+err() { echo "[ERROR] $*" 1>&2; }
 die() { err "$@"; exit 1; }
 
 check() {
-	for tool in $@
+	for tool in "$@"
 	do
 		which "$tool" >/dev/null ||
 			die "The '$tool' utility is required but not found"
 	done
+}
+
+# Commits staged changes, unless commits are being consolidated into one.
+commit() {
+	test "$consolidate" && return
+	$EXEC git diff-index --quiet --cached HEAD -- ||
+		$EXEC git commit -q -m "$msgPrefix$1"
+}
+
+# Returns success iff version $1 is strictly less than version $2.
+versionLessThan() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		na = split(a, x, "."); nb = split(b, y, ".")
+		n = na > nb ? na : nb
+		for (i = 1; i <= n; i++) {
+			if (x[i] + 0 < y[i] + 0) exit 0
+			if (x[i] + 0 > y[i] + 0) exit 1
+		}
+		exit 1
+	}'
+}
+
+# Line patterns (POSIX EREs) of every workflow file this script has ever
+# generated, across all its historical versions. Any line of a workflow file
+# not matching one of these patterns indicates a manual customization.
+workflowPatterns() {
+	cat <<'EOL'
+^[[:space:]]*$
+^name: (build|build PR|SciJava CI|SciJava PR CI)$
+^on:$
+^  (push|pull_request):$
+^    (branches|tags):$
+^      - [A-Za-z0-9._/-]+$
+^      - "\*-\[0-9\]\+\.\*"$
+^jobs:$
+^  build:$
+^    runs-on: ubuntu-latest$
+^    steps:$
+^      - uses: actions/checkout@v[0-9]+$
+^      - name: (Set up JDK 8|Set up Java|Cache m2 modules|Cache m2 folder|Set up CI environment|Execute the build|Build with Maven|Set up conda|Install conda packages)$
+^        uses: (actions/setup-java|actions/cache|s-weigand/setup-conda)@v[0-9]+$
+^        (with|env):$
+^        shell: bash$
+^        run: (\./)?\.github/(setup|build)\.sh$
+^        run: conda env update -f environment\.yml -n base$
+^          java-version: '?[0-9.]+'?$
+^          distribution: '[a-z]+'$
+^          cache: 'maven'$
+^          path: ~/\.m2(/repository)?$
+^          cache-name: cache-(m2|node-modules)$
+^          key: \$\{\{ runner\.os \}\}-build-\$\{\{ env\.cache-name \}\}.*$
+^          restore-keys: \|$
+^            \$\{\{ runner\.os \}\}-.*$
+^          FROM_PR: true$
+^          [A-Z_]+: \$\{\{ secrets\.[A-Z_]+ \}\}$
+EOL
+}
+
+# Line patterns of every CI setup/build script this script has ever generated.
+scriptPatterns() {
+	cat <<'EOL'
+^[[:space:]]*$
+^#!/bin/(ba)?sh$
+^curl -fsLO https://raw\.githubusercontent\.com/scijava/scijava-scripts/(master|main)/[a-z-]+\.sh$
+^sh [a-z-]+\.sh$
+EOL
+}
+
+# Warns if the given file contains lines not matching the given patterns.
+checkCustomized() {
+	file=$1
+	patterns=$2
+	test -f "$file" || return
+	custom=$($patterns | grep -vE -f /dev/stdin "$file")
+	test "$custom" || return
+	warn "$file contains customizations, which will be lost:"
+	echo "$custom" | sed 's/^/    | /' 1>&2
+}
+
+# Determines the Java version needed to build the project.
+javaVersion() {
+	jv=
+	if which mvn >/dev/null 2>&1
+	then
+		# Note: The sed expression strips stray ANSI escape sequences.
+		jv=$(mvn -B -q -Denforcer.skip=true \
+			org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate \
+			-Dexpression=scijava.jvm.version -DforceStdout 2>/dev/null |
+			sed 's;.\[[0-9;]*m;;g')
+	fi
+	case "$jv" in
+		[0-9]*) ;;
+		*)
+			warn "Could not evaluate scijava.jvm.version via Maven; falling back to pom.xml"
+			jv=$(grep -o '<scijava.jvm.version>[^<]*' pom.xml | head -n1 | sed 's;.*>;;')
+			;;
+	esac
+	# Convert legacy version strings (e.g. 1.8) to modern ones (e.g. 8).
+	case "$jv" in
+		1.*) jv=${jv#1.} ;;
+	esac
+	case "$jv" in
+		''|*[!0-9]*)
+			warn "Could not determine Java version; defaulting to 8"
+			jv=8
+			;;
+	esac
+	echo "$jv"
 }
 
 update() {
@@ -39,7 +147,7 @@ update() {
 	then
 		if diff -q "$file" "$tmpFile" >/dev/null
 		then
-			info "$file is already OK"
+			info "$file is already up to date"
 		else
 			info "Updating $file"
 			$EXEC rm -rf "$file"
@@ -54,14 +162,19 @@ update() {
 	$EXEC git add "$file"
 	if [ -n "$exe" ]
 	then
-		info "Adding execute permission to $file"
-		$EXEC git update-index --chmod=+x "$file"
+		case "$(git ls-files -s "$file" 2>/dev/null)" in
+			100755*) ;;
+			*)
+				info "Adding execute permission to $file"
+				$EXEC git update-index --chmod=+x "$file"
+				;;
+		esac
 	fi
-	$EXEC git diff-index --quiet HEAD -- || $EXEC git commit -m "$msgPrefix$msg"
+	commit "$msg"
 }
 
 process() {
-	cd "$1"
+	cd "$1" || die "No such directory: $1"
 
 	# -- Git sanity checks --
 
@@ -93,27 +206,42 @@ process() {
 			die "Not pom-scijava parent: $parent. Run with -p flag to skip this check."
 	fi
 
+	# -- GitHub Action sanity checks --
+
+	test -e "$ciDir" -a ! -d "$ciDir" && die "$ciDir is not a directory"
+	test -e "$ciConfigBuild" -a ! -f "$ciConfigBuild" && die "$ciConfigBuild is not a regular file"
+
+	# If any CI was already in place, consolidate all changes into one commit.
+	consolidate=
+	for f in .travis.yml .travis "$ciSetupScript" "$ciBuildScript" "$ciDir"/workflows/*
+	do
+		test -e "$f" && consolidate=true
+	done
+	test "$consolidate" &&
+		info "Existing CI configuration detected; changes will be made as a single commit"
+
+	checkCustomized "$ciConfigBuild" workflowPatterns
+	checkCustomized "$ciSetupScript" scriptPatterns
+	checkCustomized "$ciBuildScript" scriptPatterns
+
+	# -- Do things --
+
 	# Change pom.xml from Travis CI to GitHub Actions
 	domain="github.com"
 	sed 's/Travis CI/GitHub Actions/g' pom.xml |
 		sed "s;travis-ci.*;github.com/$repoSlug/actions</url>;g" >"$tmpFile"
 	update pom.xml "switch from Travis CI to GitHub Actions"
 
-	# -- GitHub Action sanity checks --
-
-	test -e "$ciDir" -a ! -d "$ciDir" && die "$ciDir is not a directory"
-	test -e "$ciConfigBuild" -a ! -f "$ciConfigBuild" && die "$ciConfigBuild is not a regular file"
-	test -e "$ciConfigBuild" && warn "$ciConfigBuild already exists"
-	test -e "$ciBuildScript" && warn "$ciBuildScript already exists"
-	test -e "$ciSetupScript" && warn "$ciSetupScript already exists"
-
 	# -- GitHub Action steps --
+
+	javaVersion=$(javaVersion)
+	info "Java version = $javaVersion"
 
 	actionCheckout="uses: actions/checkout@v6"
 	actionSetupJava="name: Set up Java
         uses: actions/setup-java@v5
         with:
-          java-version: '8'
+          java-version: '$javaVersion'
           distribution: 'zulu'
           cache: 'maven'"
 	actionSetupConda="name: Set up conda
@@ -126,7 +254,7 @@ process() {
 	actionExecuteBuild="name: Execute the build
         run: $ciBuildScript
         shell: bash"
-  actionSecrets="env:
+	actionSecrets="env:
           GPG_KEY_NAME: \${{ secrets.GPG_KEY_NAME }}
           GPG_PASSPHRASE: \${{ secrets.GPG_PASSPHRASE }}
           MAVEN_USER: \${{ secrets.MAVEN_USER }}
@@ -134,8 +262,6 @@ process() {
           CENTRAL_USER: \${{ secrets.CENTRAL_USER }}
           CENTRAL_PASS: \${{ secrets.CENTRAL_PASS }}
           SIGNING_ASC: \${{ secrets.SIGNING_ASC }}"
-
-	# -- Do things --
 
 	# Add/update the GitHub Actions build configuration file.
 	cat >"$tmpFile" <<EOL
@@ -167,6 +293,16 @@ EOL
 EOL
 	update "$ciConfigBuild" "add/update build action"
 
+	# Remove obsolete GitHub Actions build configuration files.
+	for f in $ciObsoleteConfigs
+	do
+		test -e "$f" || continue
+		checkCustomized "$f" workflowPatterns
+		info "Removing obsolete $f"
+		$EXEC git rm -q -r "$f"
+		commit "remove obsolete $f"
+	done
+
 	# Add/update the GitHub Actions setup script.
 	cat >"$tmpFile" <<EOL
 #!/bin/sh
@@ -189,8 +325,7 @@ EOL
 	if [ -z "$SKIP_PARENT_CHECK" ]
 	then
 		version=$(grep -A4 '<parent>' pom.xml | grep '<version>' | sed 's;.*<version>\(.*\)</version>.*;\1;')
-		# HACK: Using a lexicographic comparison here is imperfect.
-		if [ "$version" \< "$pomMinVersion" ]
+		if versionLessThan "$version" "$pomMinVersion"
 		then
 			info 'Upgrading pom-scijava version'
 			sed "s|^		<version>$version</version>$|		<version>$pomMinVersion</version>|" pom.xml >"$tmpFile"
@@ -224,30 +359,71 @@ EOL
 		update pom.xml 'deploy releases to the SciJava repository'
 	fi
 
-	# update the README
+	# Add/update the README badge.
 	# https://docs.github.com/en/actions/managing-workflow-runs/adding-a-workflow-status-badge
-	if grep -q "travis-ci.*svg" README.md >/dev/null 2>&1
+	# Any existing Travis CI or GitHub Actions badge for this repository is
+	# replaced with the current one, and any further such badges are removed.
+	badge="[![Build Status](https://$domain/$repoSlug/actions/$ciSlugBuild/badge.svg)](https://$domain/$repoSlug/actions/$ciSlugBuild)"
+	if [ ! -f README.md ]
 	then
-		info "Updating README.md GitHub Action badge"
-		sed "s;travis-ci.*;$domain/$repoSlug/actions/$ciSlugBuild/badge.svg)](https://$domain/$repoSlug/actions/$ciSlugBuild);g" README.md >"$tmpFile"
+		info "No README.md; skipping GitHub Action badge"
+	elif SLUG=$(echo "$repoSlug" | sed 's/\./\\./g') awk -v badge="$badge" '
+		BEGIN {
+			gha = "\\[!\\[[^]]*\\]\\(https://github\\.com/" ENVIRON["SLUG"] "/(actions/)?workflows/[^)]*/badge\\.svg[^)]*\\)\\]\\([^)]*\\)"
+			travis = "\\[!\\[[^]]*\\]\\(https?://(api\\.)?travis-ci\\.(org|com)/[^)]*\\)\\]\\([^)]*\\)"
+			pat = "(" gha ")|(" travis ")"
+		}
+		{
+			line = $0; out = ""
+			while (match(line, pat)) {
+				out = out substr(line, 1, RSTART - 1)
+				if (!found) { out = out badge; found = 1 }
+				line = substr(line, RSTART + RLENGTH)
+			}
+			out = out line
+			# Drop lines emptied by badge removal, plus one following blank line.
+			if (out != $0 && out ~ /^[ \t]*$/) { dropBlank = 1; next }
+			if (dropBlank && out ~ /^[ \t]*$/) { dropBlank = 0; next }
+			dropBlank = 0
+			print out
+		}
+		END { exit found ? 0 : 3 }
+	' README.md >"$tmpFile"
+	then
 		update README.md 'update README.md badge link'
-	elif grep -qF "$domain/$repoSlug/actions/$ciSlugBuild/badge.svg" README.md >/dev/null 2>&1
-	then
-		info "GitHub Action badge already present in README.md"
 	else
 		info "Adding GitHub Action badge to README.md"
-		echo "[![Build Status](https://$domain/$repoSlug/actions/$ciSlugBuild/badge.svg)](https://$domain/$repoSlug/actions/$ciSlugBuild)" >"$tmpFile"
+		echo "$badge" >"$tmpFile"
 		echo >>"$tmpFile"
-		test -f README.md && cat README.md >>"$tmpFile"
+		cat README.md >>"$tmpFile"
 		update README.md 'add README.md badge link'
 	fi
 
 	# remove old Travis CI configuration
-	test ! -e .travis.yml || $EXEC git rm -rf .travis.yml
-	test ! -e .travis || $EXEC git rm -rf .travis
-	$EXEC git diff-index --quiet HEAD -- &&
-		info "No old CI configuration to remove." ||
-		$EXEC git commit -m "${msgPrefix}remove Travis CI configuration"
+	if [ -e .travis.yml -o -e .travis ]
+	then
+		info "Removing Travis CI configuration"
+		test ! -e .travis.yml || $EXEC git rm -q -rf .travis.yml
+		test ! -e .travis || $EXEC git rm -q -rf .travis
+		commit "remove Travis CI configuration"
+	else
+		info "No old Travis CI configuration to remove"
+	fi
+
+	# Commit all changes at once, if consolidating.
+	if [ "$consolidate" ]
+	then
+		if [ "$EXEC" ]
+		then
+			info "Any changes would be committed as: $consolidatedMsg"
+		elif git diff-index --quiet --cached HEAD --
+		then
+			info "No changes needed"
+		else
+			git commit -q -m "$consolidatedMsg"
+			info "Committed: $consolidatedMsg"
+		fi
+	fi
 }
 
 cat <<EOL
@@ -263,7 +439,7 @@ secrets to your GitHub organization if they aren't already present.
 EOL
 
 # call check method to verify prerequisites
-check git grep sed perl
+check git grep sed perl awk
 
 # parse arguments
 EXEC=:
@@ -285,7 +461,7 @@ test "$EXEC" && warn "Simulation only. Run with -f flag to go for real."
 # process arguments
 if [ $# -gt 0 ]
 then
-	for d in $@
+	for d in "$@"
 	do (
 		echo "[$d]"
 		process "$d"
