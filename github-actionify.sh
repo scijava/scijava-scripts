@@ -351,29 +351,26 @@ EOL
 		fi
 	fi
 
-	# ensure <releaseProfiles> section is present
+	# Sign JARs when deploying releases to the SciJava Maven repository.
+	# Note: Without a <releaseProfiles> property, releases deploy to Maven
+	# Central, as configured by pom-scijava-base; that choice is left alone.
 	releaseProfile=$(grep '<releaseProfiles>' pom.xml 2>/dev/null | sed 's/[^>]*>//' | sed 's/<.*//')
-	if [ "$releaseProfile" ]
-	then
-		case "$releaseProfile" in
-			sign,deploy-to-scijava)
-				info 'No changes needed to <releaseProfiles> property'
-				;;
-			deploy-to-scijava)
-				info 'Updating <releaseProfiles> property'
-				sed 's;\(<releaseProfiles>\).*\(</releaseProfiles>\);\1sign,deploy-to-scijava\2;' pom.xml >"$tmpFile"
-				update pom.xml 'sign JARs when deploying releases'
-				;;
-			*)
-				warn "Unknown release profile: $releaseProfile"
-				;;
-		esac
-	else
-		info 'Adding <releaseProfiles> property'
-		cp pom.xml "$tmpFile"
-		perl -0777 -i -pe 's/(\n\t<\/properties>\n)/\n\n\t\t<!-- NB: Deploy releases to the SciJava Maven repository. -->\n\t\t<releaseProfiles>sign,deploy-to-scijava<\/releaseProfiles>\1/igs' "$tmpFile"
-		update pom.xml 'deploy releases to the SciJava repository'
-	fi
+	case "$releaseProfile" in
+		'')
+			info 'No <releaseProfiles> property; releases deploy to Maven Central'
+			;;
+		sign,deploy-to-scijava|sonatype-oss-release)
+			info 'No changes needed to <releaseProfiles> property'
+			;;
+		deploy-to-scijava)
+			info 'Updating <releaseProfiles> property'
+			sed 's;\(<releaseProfiles>\).*\(</releaseProfiles>\);\1sign,deploy-to-scijava\2;' pom.xml >"$tmpFile"
+			update pom.xml 'sign JARs when deploying releases'
+			;;
+		*)
+			warn "Unknown release profile: $releaseProfile"
+			;;
+	esac
 
 	# Add/update the README badge.
 	# https://docs.github.com/en/actions/managing-workflow-runs/adding-a-workflow-status-badge
