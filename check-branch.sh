@@ -1,4 +1,4 @@
-#/bin/sh
+#!/bin/sh
 
 # check-branch.sh - Iterate over all new commits of a topic branch,
 #                   recording whether the build passes or fails for each.
