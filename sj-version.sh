@@ -62,11 +62,11 @@ fi
 if [ -n "$diff" ]
 then
 	# compare two versions
-	props $version > $version.tmp
-	props $diff > $diff.tmp
-	diff -y $version.tmp $diff.tmp
-	rm $version.tmp $diff.tmp
+	props "$version" > "$version".tmp
+	props "$diff" > "$diff".tmp
+	diff -y "$version".tmp "$diff".tmp
+	rm "$version".tmp "$diff".tmp
 else
 	# dump props for one version
-	props $version
+	props "$version"
 fi
